@@ -1,6 +1,6 @@
 # Production Server Setup
 
-Automated setup for a production Ubuntu server hosting one or more Node applications. `setup.sh` prepares the server once (NGINX, Node.js, PM2, Certbot, ops/deploy users, SSH hardening). `add-app` then adds each application with its own isolated user, PM2 daemon, NGINX site, SSL certificate and a placeholder page, so you can verify it's live before deploying. `remove-app` undoes everything `add-app` created for an app.
+Automated setup for a production Ubuntu server hosting one or more Node applications or static sites. `setup.sh` prepares the server once (NGINX, Node.js, PM2, Certbot, ops/deploy users, SSH hardening). `add-app` then adds each application with its own isolated user, PM2 daemon, NGINX site, SSL certificate and a placeholder page, so you can verify it's live before deploying. `app-domain` adds, removes or renames an app's domains later, and `remove-app` undoes everything `add-app` created for an app.
 
 ## Prerequisites
 
@@ -8,7 +8,7 @@ Complete these steps **before** running the script.
 
 ### 1. Linux server
 
-- Create a linux server, recommended Ubuntu
+- Create an Ubuntu server (tested on 22.04, 24.04 and 26.04)
 - Note its public IP address
 - Ensure you can SSH in as `root`
 
@@ -24,6 +24,8 @@ On your DNS provider:
 
 > DNS propagation can take up to 24 hours, but is usually a few minutes.
 
+To give an app more domains later (e.g. `www.`), create their records the same way, then use [`app-domain`](#managing-an-apps-domains).
+
 ### 3. SSH Access
 
 Have your public keys ready to paste when prompted (`~/.ssh/id_ed25519.pub` or `~/.ssh/id_rsa.pub`):
@@ -37,7 +39,7 @@ Have your public keys ready to paste when prompted (`~/.ssh/id_ed25519.pub` or `
 
 ## Run the Script
 
-SSH into the server as root, then download and run the setup script. It fetches `add-app`, `remove-app` and the placeholder from this repository:
+SSH into the server as root, then download and run the setup script. It fetches `add-app`, `remove-app`, `app-domain` and the placeholder from this repository:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/luixfr/Setup-Node-Server/main/setup.sh -o setup.sh && bash setup.sh
@@ -74,6 +76,31 @@ It shows everything it will remove and asks you to type the app name to confirm.
 Other apps aren't affected, and the name, domain and port can be reused straight away. Remove the app's DNS record yourself if you no longer need it.
 
 `remove-app` only removes apps that `add-app` created: each app is recorded in `/var/lib/server-setup/apps/<name>.conf` when it's added. It refuses to delete root, the deploy user, any sudoer or any user with a login shell. If `add-app` fails halfway, run `remove-app` with the same name to clean up what it created.
+
+### Managing an app's domains
+
+As the admin user:
+
+```bash
+sudo app-domain                                       # all apps and their domains
+sudo app-domain [YOUR_APP_NAME]                       # one app's domains and certificate
+sudo app-domain [YOUR_APP_NAME] add www.example.com   # add one or more domains
+sudo app-domain [YOUR_APP_NAME] remove old.example.com
+sudo app-domain [YOUR_APP_NAME] edit old.example.com new.example.com
+```
+
+**Before adding a domain**, create its DNS A record pointing to the server. `app-domain` refuses domains that don't resolve yet, and warns if one resolves to a different IP.
+
+Each change:
+- **Updates NGINX:** every `server_name` in the app's site, plus Certbot's HTTP → HTTPS redirect for each domain.
+- **Updates the certificate:** the app's single certificate is expanded or shrunk to exactly the new list of domains.
+- **Is all-or-nothing:** if NGINX or Certbot fails, the previous config is restored and nothing changes.
+
+It refuses a domain that another app already uses, and it won't remove an app's last domain (use `remove-app` for that).
+
+**Primary domain.** Each app's NGINX file (`/etc/nginx/conf.d/<primary>.conf`), certificate and app record are named after its primary domain, the one it was created with. If you `edit` or `remove` the primary domain, `app-domain` renames all three: the edited domain, or else the first remaining one, becomes the new primary. That keeps `remove-app` working. When the primary domain changes, also update anything inside the app that uses its domain, as `deploy`: `DOMAIN` in `ecosystem.config.js`, `.env`, CORS, cookies, OAuth redirect URLs. Then restart the app, or rebuild and redeploy a static site.
+
+Remove DNS records you no longer use yourself.
 
 ---
 
@@ -114,35 +141,55 @@ Other apps aren't affected, and the name, domain and port can be reused straight
 | Certbot | Obtains and auto-renews Let's Encrypt SSL certificates |
 | Node.js LTS | JavaScript runtime |
 | yarn, prisma | Global packages for Next.js apps |
-| PM2 | Process manager (each app runs its own PM2 daemon) |
+| PM2 | Process manager (each app runs its own sandboxed PM2 daemon). `/usr/local/sbin/pm2` is a guard that app users' `pm2` commands go through |
 | SSH hardening | Root login and password auth disabled (only when the admin user has an SSH key) |
-| `add-app`, `remove-app` | Installed in `/usr/local/sbin/`. Settings in `/etc/server-setup.conf`, one record per app in `/var/lib/server-setup/apps/` |
+| `add-app`, `remove-app`, `app-domain` | Installed in `/usr/local/sbin/`. Settings in `/etc/server-setup.conf`, one record per app in `/var/lib/server-setup/apps/` |
 
 ### Per app (`add-app`)
 
 | Component | Purpose |
 |-----------|---------|
-| `<name>` user | Runs the app. No login shell, no sudo, read-only access to its own code only |
+| `<name>` user | Runs the app. No login shell, no sudo. Sees only its own code (read-only) and home |
 | `/var/www/<name>` | App code, owned by `deploy`, group `<name>`, mode `2750` |
-| PM2 daemon | Runs as `<name>` (systemd unit `pm2-<name>`), with log rotation. Restarts the app on boot |
-| Sudo rule | `/etc/sudoers.d/deploy-<name>`: lets `deploy` run `pm2` as `<name>` |
-| NGINX site | `/etc/nginx/conf.d/<domain>.conf`, proxying to the app's port |
-| SSL certificate | Requested from Let's Encrypt, with HTTP → HTTPS redirect |
+| PM2 daemon | Runs as `<name>` (systemd unit `pm2-<name>`), sandboxed, with log rotation. Restarts the app on boot |
+| Sandbox | `/etc/systemd/system/pm2-<name>.service.d/sandbox.conf`: limits the app to its own directories (see [Security model](#security-model)) |
+| Sudo rule | `/etc/sudoers.d/deploy-<name>`: lets `deploy` run `pm2` (through the guard) as `<name>` |
+| NGINX site | `/etc/nginx/conf.d/<domain>.conf` (named after the app's primary domain), proxying to the app's port |
+| SSL certificate | One Let's Encrypt certificate per app, covering all its domains, with HTTP → HTTPS redirect |
 | Placeholder app | Simple Node.js server so you can verify the stack works immediately |
-| App record | `/var/lib/server-setup/apps/<name>.conf`: name, domain, port. Used by `remove-app` |
+| App record | `/var/lib/server-setup/apps/<name>.conf`: name, primary domain, port. Used by `remove-app` and `app-domain` |
 
 ### Security model
+
+Each user has one job:
+
+- **`ops`** administers the server: NGINX, firewall, SSL certificates, SSH, system services, adding and removing apps.
+- **`deploy`** deploys code into the app directories and restarts apps after a deploy.
+- **Each app user** runs its app and can only reach its own directories.
 
 | | ops | deploy | &lt;name&gt; |
 |---|---|---|---|
 | SSH login | ✅ | ✅ | ❌ |
 | sudo | ✅ (no password) | ❌ (only `sudo -u <name> pm2`) | ❌ |
-| Write app code (`/var/www/<name>`) | via sudo | ✅ (owner) | ❌ (read-only via group) |
-| Read other apps' code, `.env`, logs | via sudo | ✅ | ❌ |
-| Control other apps' processes | via sudo | ✅ (via pm2) | ❌ |
-| Write NGINX config | via sudo | ❌ | ❌ |
+| Write app code (`/var/www/<name>`) | via sudo | ✅ (owner) | ❌ (read-only; writable only where you `chmod g+w`) |
+| Read other apps' code, `.env`, logs | via sudo | ✅ | ❌ (not even visible) |
+| Control other apps' processes | via sudo | ✅ (via pm2) | ❌ (not even visible) |
+| NGINX, firewall, SSL, SSH, system services | ✅ | ❌ | ❌ |
 
-A compromised app can't change its own code, touch other apps (their secrets, logs or processes), change the NGINX config, or escalate to root. Letting `deploy` run `pm2` as each app user adds nothing `deploy` couldn't already do, because it owns the code those users run.
+**App sandbox.** Each app's PM2 daemon, and everything it starts, runs inside a systemd sandbox. From inside the app:
+
+| | |
+|---|---|
+| `/var/www` | Only its own `/var/www/<name>` is visible |
+| `/home` | Only its own home (PM2 data, logs, npm cache) is visible |
+| `/etc/nginx`, `/etc/letsencrypt`, `/etc/ssh`, `/etc/sudoers.d`, `/root`, server-setup settings | Hidden |
+| Rest of the filesystem | Read-only |
+| `/tmp`, `/var/tmp` | Private to the app |
+| Processes | Only its own are visible |
+| Privileges | No sudo, no setuid, no privilege escalation |
+| Network | Allowed (APIs, databases). Apps can still reach each other's ports on `localhost`, so don't trust requests just because they come from localhost |
+
+A compromised app can't change its own code, see or touch other apps (their code, secrets, logs or processes), read NGINX or SSL config, or escalate to root. Letting `deploy` run `pm2` as each app user adds nothing `deploy` couldn't already do, because it owns the code those users run.
 
 ---
 
@@ -191,6 +238,35 @@ As `ops`:
 sudo certbot renew --dry-run
 ```
 
+### Static sites (Vue, React, Vite builds)
+
+A site that's only HTML, JS and CSS doesn't need Node at runtime: NGINX serves the build directly. Add it with `add-app` like any other app, then:
+
+1. **As `deploy`, upload the build** into a subfolder of the app directory and remove the placeholder process:
+   ```bash
+   rsync -avz --delete dist/ deploy@your-domain.com:/var/www/[YOUR_APP_NAME]/dist/   # from your machine
+   sudo -u [YOUR_APP_NAME] pm2 delete [YOUR_APP_NAME] && sudo -u [YOUR_APP_NAME] pm2 save
+   ```
+2. **As `ops`, let NGINX read the app's files.** App directories are `2750` (no access for other users), so NGINX needs the app's group:
+   ```bash
+   sudo usermod -aG [YOUR_APP_NAME] nginx
+   sudo systemctl restart nginx
+   ```
+3. **As `ops`, point the site at the build** in `/etc/nginx/conf.d/<domain>.conf`. In the `listen 443 ssl` block, replace the `location / { proxy_pass ... }` block with:
+   ```nginx
+   root /var/www/[YOUR_APP_NAME]/dist;
+   index index.html;
+
+   location / {
+       try_files $uri $uri/ /index.html;   # client-side routing fallback
+   }
+   ```
+   Keep the `# managed by Certbot` lines. Then `sudo nginx -t && sudo systemctl reload nginx`.
+
+> Always point `root` at the build folder, never at `/var/www/<name>` itself: NGINX can read everything in the app's group, so it would serve `.env` and `ecosystem.config.js` to anyone who asks.
+
+Make sure the uploaded files are group-readable (`chmod -R g+rX /var/www/[YOUR_APP_NAME]/dist`), or NGINX returns 403.
+
 ---
 
 ## Managing PM2 and Logs
@@ -204,6 +280,11 @@ Each app has its own PM2, running as that app's user. There's no shared or root 
 | systemd service (starts PM2 on boot) | `pm2-alpha` |
 
 App users can't log in, so manage PM2 from the `deploy` user, prefixing every command with `sudo -u <name>`. That's the only thing `deploy` is allowed to run with sudo.
+
+These commands go through a guard (`/usr/local/sbin/pm2`) that keeps apps inside their sandbox:
+- **It refuses to run while the app's PM2 service is stopped.** Otherwise PM2 would start a new copy outside the sandbox. Ask `ops` to run `sudo systemctl start pm2-<name>`.
+- **It blocks `pm2 kill` and `pm2 update`**, which would also replace the sandboxed daemon. Ask `ops` to run `sudo systemctl restart pm2-<name>` instead.
+- **Inside the sandbox, the app only sees its own directories.** Always start apps from their `ecosystem.config.js`, which sets `cwd` to `/var/www/<name>`.
 
 ### Processes (as `deploy`)
 
@@ -273,6 +354,52 @@ alias pm2-beta='sudo -u beta pm2'
 
 ---
 
+## Server Administration (as `ops`)
+
+`ops` handles everything outside the app directories. A few common tasks:
+
+**Firewall (ufw)**
+```bash
+sudo ufw status numbered
+sudo ufw allow 5432/tcp comment 'postgres from anywhere'          # open a port
+sudo ufw allow from 203.0.113.10 to any port 5432 proto tcp       # open a port to one IP only
+sudo ufw delete <number>                                          # remove a rule
+```
+Ports 22, 80 and 443 are open by default. Apps don't need their own ports opened: NGINX forwards traffic to them on `localhost`.
+
+**NGINX**
+
+`/etc/nginx` is owned by root, so `ops` edits it through sudo:
+```bash
+sudo nano /etc/nginx/conf.d/<domain>.conf   # one file per app (or: sudoedit, to use your own editor)
+sudo nginx -t                               # always test before applying
+sudo systemctl reload nginx
+```
+Leave the `# managed by Certbot` lines in place. Put server-wide settings (gzip, security headers) in a new file such as `/etc/nginx/conf.d/10-common.conf`, and don't edit `00-default.conf`, the catch-all.
+
+**Domains and SSL certificates**
+```bash
+sudo app-domain <name> add|remove|edit ...  # change an app's domains (see "Managing an app's domains")
+sudo certbot certificates                   # list certificates and expiry dates
+sudo certbot renew --dry-run                # test renewal
+sudo certbot --nginx -d <domain>            # (re)issue a certificate for an app
+```
+
+**App services**
+```bash
+sudo systemctl status pm2-<name>            # an app's sandboxed PM2 daemon
+sudo systemctl restart pm2-<name>           # restart it (restores the saved process list)
+sudo add-app / sudo remove-app <name>       # add or remove an app
+```
+
+**System**
+```bash
+sudo apt update && sudo apt upgrade         # updates (nginx comes from nginx.org)
+sudo journalctl -u <service> -n 100         # logs for any service
+```
+
+---
+
 ## Testing in Docker
 
 You can test the scripts locally against a Docker container that mimics a fresh Ubuntu server before running them on a real one.
@@ -297,6 +424,7 @@ bash /root/setup.sh
 # Add or remove apps afterwards with:
 add-app
 remove-app <name>
+app-domain <name> add other.example.com
 ```
 
 When prompted, use any value for the domain (e.g. `test.example.com`) — Certbot will fail gracefully since there's no real DNS, but everything else runs to completion.
@@ -313,7 +441,7 @@ You should see the "Server is ready" page served through NGINX → PM2 → Node.
 
 ### Iterate without rebuilding
 
-`setup.sh`, `add-app.sh`, `remove-app.sh` and `placeholder.js` are volume-mounted into the container, so edits you make locally are reflected immediately — just re-run the script inside the container without rebuilding the image. `setup.sh` uses these local copies instead of downloading them.
+`setup.sh`, `add-app.sh`, `remove-app.sh`, `app-domain.sh` and `placeholder.js` are volume-mounted into the container, so edits you make locally are reflected immediately — just re-run the script inside the container without rebuilding the image. `setup.sh` uses these local copies instead of downloading them.
 
 ### Tear down
 
@@ -340,6 +468,16 @@ DNS hadn't propagated yet. Once the domain resolves, run:
 ```bash
 sudo certbot --nginx -d your-domain.com   # as ops
 ```
+If the app has several domains, run `sudo app-domain [YOUR_APP_NAME]` to see them and include each with its own `-d`.
+
+**403 Forbidden on a static site**
+NGINX can't read the files. Check that `nginx` is in the app's group (`id nginx`, then restart NGINX after adding it), that `root` points at the build folder, and that the files are group-readable. See [Static sites](#static-sites-vue-react-vite-builds).
+
+**`app-domain` refuses to run: "The current NGINX configuration has errors"**
+It won't change anything while NGINX is already broken, so it can always roll back to a working config. Run `sudo nginx -t`, fix what it reports, then try again.
+
+**`app-domain` says "NGINX site ... not found"**
+It expects the site at `/etc/nginx/conf.d/<primary domain>.conf`. If you renamed the file by hand, rename it back.
 
 **App not responding**
 Check PM2 logs:

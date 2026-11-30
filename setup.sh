@@ -30,6 +30,7 @@ CONFIG_FILE="/etc/server-setup.conf"
 SHARE_DIR="/usr/local/share/server-setup"
 ADD_APP_BIN="/usr/local/sbin/add-app"
 REMOVE_APP_BIN="/usr/local/sbin/remove-app"
+APP_DOMAIN_BIN="/usr/local/sbin/app-domain"
 
 # ============================================================
 # Pre-flight checks
@@ -339,16 +340,51 @@ section "7. PM2 Installation"
 npm install -g pm2
 info "PM2 installed."
 
+# Guard for app users' pm2. Each app's daemon runs sandboxed under systemd
+# (pm2-<name>); a plain pm2 command would start a new, unsandboxed daemon if that
+# one isn't running. sudo's secure_path finds /usr/local/sbin before /usr/local/bin,
+# so `sudo -u <app> pm2 ...` runs this guard, and deploy's sudo rules only allow it.
+cat > /usr/local/sbin/pm2 <<'EOF'
+#!/bin/bash
+# Installed by setup.sh — see README "Managing PM2 and Logs"
+set -euo pipefail
+REAL_PM2=/usr/local/bin/pm2
+
+# root (e.g. ops running `sudo pm2 startup ...`) uses pm2 directly
+[[ $EUID -eq 0 ]] && exec "$REAL_PM2" "$@"
+
+UNIT="pm2-$(id -un)"
+if ! systemctl is-active --quiet "$UNIT"; then
+    echo "pm2: the sandboxed PM2 daemon ($UNIT) is not running." >&2
+    echo "     Ask ops to start it: sudo systemctl start $UNIT" >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    kill|update|updatePM2|deepUpdate)
+        echo "pm2: '$1' would replace the sandboxed daemon with an unsandboxed one." >&2
+        echo "     Ask ops to restart it instead: sudo systemctl restart $UNIT" >&2
+        exit 1
+        ;;
+esac
+
+export HOME="${HOME:-$(getent passwd "$(id -un)" | cut -d: -f6)}"
+exec "$REAL_PM2" "$@"
+EOF
+chmod 755 /usr/local/sbin/pm2
+info "Installed pm2 guard (/usr/local/sbin/pm2) for app users."
+
 # ============================================================
-# 8. Install add-app and remove-app
+# 8. Install app management scripts (add-app, remove-app, app-domain)
 # ============================================================
 
-section "8. Installing add-app and remove-app"
+section "8. Installing app management scripts"
 
 mkdir -p "$SHARE_DIR"
 fetch_file "add-app.sh" "$ADD_APP_BIN"
 fetch_file "remove-app.sh" "$REMOVE_APP_BIN"
-chmod 755 "$ADD_APP_BIN" "$REMOVE_APP_BIN"
+fetch_file "app-domain.sh" "$APP_DOMAIN_BIN"
+chmod 755 "$ADD_APP_BIN" "$REMOVE_APP_BIN" "$APP_DOMAIN_BIN"
 fetch_file "placeholder.js" "${SHARE_DIR}/placeholder.js"
 chmod 644 "${SHARE_DIR}/placeholder.js"
 
@@ -358,9 +394,9 @@ chmod 644 "${SHARE_DIR}/placeholder.js"
     printf 'DEPLOY_USER=%q\n' "$DEPLOY_USER"
     printf 'SSL_EMAIL=%q\n' "$SSL_EMAIL"
 } > "$CONFIG_FILE"
-chmod 644 "$CONFIG_FILE"
+chmod 600 "$CONFIG_FILE"
 
-info "Installed $ADD_APP_BIN and $REMOVE_APP_BIN (settings in $CONFIG_FILE)."
+info "Installed $ADD_APP_BIN, $REMOVE_APP_BIN and $APP_DOMAIN_BIN (settings in $CONFIG_FILE)."
 
 # ============================================================
 # Done — optionally add the first app

@@ -41,7 +41,9 @@ export PATH="/usr/local/bin:$PATH"
 for CMD in pm2 nginx certbot; do
     command -v "$CMD" >/dev/null 2>&1 || error "'$CMD' not found. Run setup.sh first."
 done
-PM2_BIN="$(command -v pm2)"
+# deploy's sudo rule allows only the guard installed by setup.sh, never pm2 directly
+PM2_GUARD="/usr/local/sbin/pm2"
+[[ -x "$PM2_GUARD" ]] || error "$PM2_GUARD not found. Re-run setup.sh to install it."
 
 # Port is taken if another app's NGINX site proxies to it or something listens on it
 port_in_use() {
@@ -114,7 +116,7 @@ read -rp "Create this app? [y/N]: " CONFIRM
 # Record the app before creating anything, so remove-app can undo exactly what was
 # created — including after a run that failed halfway.
 mkdir -p "$APPS_DIR"
-chmod 755 "$APPS_DIR"
+chmod 700 "$APPS_DIR"
 {
     echo "# Written by add-app — read by remove-app"
     printf 'APP_NAME=%q\n' "$APP_NAME"
@@ -124,7 +126,7 @@ chmod 755 "$APPS_DIR"
     printf 'DEPLOY_USER=%q\n' "$DEPLOY_USER"
     printf 'CREATED=%q\n' "$(date -Iseconds)"
 } > "${APPS_DIR}/${APP_NAME}.conf"
-chmod 644 "${APPS_DIR}/${APP_NAME}.conf"
+chmod 600 "${APPS_DIR}/${APP_NAME}.conf"
 
 # Run a command as the app user (which has no login shell) with its own PM2 home
 as_app() {
@@ -201,15 +203,48 @@ info "Created $APP_DIR (owner: $DEPLOY_USER, group: $APP_USER, mode 2750) with p
 section "3. PM2"
 
 # systemd unit pm2-<name> starts this app's PM2 daemon on boot
-if pm2 startup systemd -u "$APP_USER" --hp "$APP_HOME"; then
-    systemctl start "$PM2_UNIT" || true
-    info "PM2 startup configured (systemd unit: $PM2_UNIT)."
-else
-    warn "Could not configure PM2 startup. Run as root: pm2 startup systemd -u $APP_USER --hp $APP_HOME"
-fi
+pm2 startup systemd -u "$APP_USER" --hp "$APP_HOME" \
+    || error "Could not configure PM2 startup (pm2 startup systemd -u $APP_USER --hp $APP_HOME failed)."
+
+# Sandbox the PM2 daemon and everything it starts: the app sees only its own code
+# directory and home. Other apps, NGINX/SSL config, server settings, other users'
+# processes and the shared /tmp are hidden; the rest of the system is read-only.
+SANDBOX_DIR="/etc/systemd/system/${PM2_UNIT}.service.d"
+mkdir -p "$SANDBOX_DIR"
+cat > "${SANDBOX_DIR}/sandbox.conf" <<EOF
+# Written by add-app — restricts the app to its own directories
+[Service]
+# Filesystem: read-only system, only this app's dirs are visible under /var/www and /home
+ProtectSystem=strict
+ProtectHome=tmpfs
+TemporaryFileSystem=/var/www:ro
+BindPaths=${APP_HOME} ${APP_DIR}
+InaccessiblePaths=-/etc/nginx -/etc/letsencrypt -/etc/sudoers.d -/etc/ssh -/etc/server-setup.conf -/var/lib/server-setup -/root
+PrivateTmp=yes
+PrivateDevices=yes
+
+# Processes: only this app's own processes are visible; no privilege escalation
+ProtectProc=invisible
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+
+# Kernel and system
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+EOF
+systemctl daemon-reload
+systemctl start "$PM2_UNIT" || error "Could not start $PM2_UNIT. See: journalctl -u $PM2_UNIT"
+info "PM2 startup configured (systemd unit: $PM2_UNIT, sandboxed to ${APP_DIR} and ${APP_HOME})."
 
 # Deploy may run pm2 only as this app's user — never as root.
-echo "${DEPLOY_USER} ALL=(${APP_USER}) NOPASSWD: ${PM2_BIN}" > "$DEPLOY_SUDOERS"
+echo "${DEPLOY_USER} ALL=(${APP_USER}) NOPASSWD: ${PM2_GUARD}" > "$DEPLOY_SUDOERS"
 chmod 440 "$DEPLOY_SUDOERS"
 visudo -cf "$DEPLOY_SUDOERS" >/dev/null || { rm -f "$DEPLOY_SUDOERS"; error "Invalid sudoers rule for $DEPLOY_USER."; }
 info "'$DEPLOY_USER' can run: sudo -u $APP_USER pm2 ..."

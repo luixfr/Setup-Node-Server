@@ -56,6 +56,7 @@ APP_HOME="/home/${APP_USER}"
 APP_DIR="/var/www/${APP_NAME}"
 PM2_UNIT="pm2-${APP_USER}"
 PM2_UNIT_FILE="/etc/systemd/system/${PM2_UNIT}.service"
+PM2_DROPIN_DIR="/etc/systemd/system/${PM2_UNIT}.service.d"
 DEPLOY_SUDOERS="/etc/sudoers.d/${DEPLOY_USER}-${APP_USER}"
 NGINX_CONF="${NGINX_CONF_DIR}/${DOMAIN}.conf"
 CERT_RENEWAL_CONF="/etc/letsencrypt/renewal/${DOMAIN}.conf"
@@ -137,6 +138,7 @@ fi
 info "All processes of '$APP_USER' stopped."
 
 rm -f "$PM2_UNIT_FILE"
+rm -rf "$PM2_DROPIN_DIR"
 systemctl daemon-reload
 systemctl reset-failed "$PM2_UNIT" &>/dev/null || true
 info "Removed systemd unit $PM2_UNIT."
